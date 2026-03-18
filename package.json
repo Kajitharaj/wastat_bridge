@@ -1,0 +1,29 @@
+{
+    "name": "whatsapp-status-checker",
+    "version": "1.0.0",
+    "description": "WhatsApp Web presence bridge for WaStat Flutter app",
+    "main": "src/index.js",
+    "scripts": {
+        "start": "node src/index.js",
+        "dev": "nodemon src/index.js"
+    },
+    "dependencies": {
+        "@whiskeysockets/baileys": "^6.7.9",
+        "express": "^4.18.3",
+        "ws": "^8.16.0",
+        "qrcode": "^1.5.3",
+        "pino": "^8.19.0",
+        "pino-pretty": "^11.0.0",
+        "dotenv": "^16.4.5",
+        "cors": "^2.8.5",
+        "helmet": "^7.1.0",
+        "express-rate-limit": "^7.2.0",
+        "uuid": "^9.0.1"
+    },
+    "devDependencies": {
+        "nodemon": "^3.1.0"
+    },
+    "engines": {
+        "node": ">=18.0.0"
+    }
+}
