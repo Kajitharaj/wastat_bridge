@@ -1,5 +1,5 @@
 {
-    "name": "whatsapp-status-checker",
+    "name": "wastat-bridge",
     "version": "1.0.0",
     "description": "WhatsApp Web presence bridge for WaStat Flutter app",
     "main": "src/index.js",
