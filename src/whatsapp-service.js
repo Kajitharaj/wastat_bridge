@@ -26,6 +26,12 @@ const STATE = {
 // How long (ms) to wait after presenceSubscribe() for a correlated @lid ping
 const LID_CORRELATION_WINDOW_MS = 3000
 
+// Max age of a parked pending event before it is discarded
+const PENDING_LID_TTL_MS = 60_000
+
+// Max number of parked pending events at any time
+const MAX_PENDING_LID_EVENTS = 200
+
 class WhatsAppService {
     constructor(wsManager) {
         this.ws = wsManager
@@ -43,14 +49,15 @@ class WhatsAppService {
         this.allLidToPhone = new Map()
 
         // Pending @lid events waiting for resolution
+        // Each entry: { jid, presence, queuedAt }
         this.pendingLidEvents = []
 
-        // Correlation window: while subscribing we watch for @lid pings
-        // that arrive immediately after presenceSubscribe() — those pings
-        // are almost always the LID for the phone we just subscribed.
-        //
-        // Structure: { phoneJid, contactId, expiresAt }
-        this._correlationWindow = null
+        // FIX: use a Map (phoneJid → { contactId, expiresAt }) instead of a
+        // single slot so that concurrent subscriptions don't race each other.
+        this._correlationWindows = new Map()
+
+        // FIX: cache the latest QR so late HTTP-polling clients can fetch it.
+        this._currentQR = null
 
         this._reconnectAttempts = 0
         this._reconnectTimer = null
@@ -93,26 +100,49 @@ class WhatsAppService {
         const normJid = this._normaliseJid(jid)
         this.subscriptions.delete(normJid)
         this.subscriptions.delete(this._bareDigits(jid))
+        this._correlationWindows.delete(normJid)
         logger.info({ normJid }, 'Unsubscribed')
     }
 
     async logout() {
         try { await this.sock?.logout() } catch { }
         this.state = STATE.DISCONNECTED
+
+        // FIX: clear all session-bound LID state so stale mappings from the
+        // old session don't pollute the next QR scan (WhatsApp may reassign LIDs).
+        this.lidMap.clear()
+        this.allLidToPhone.clear()
+        this.pendingLidEvents = []
+        this._correlationWindows.clear()
+        this._currentQR = null
+
         this.ws.broadcastAuthLogout()
     }
 
     getStatus() {
+        const trackedContacts = [...new Set(
+            [...this.subscriptions.keys()].filter(k => k.includes('@s.whatsapp.net'))
+        )]
+
+        // FIX: cap lidMappings in the response so a large contact list doesn't
+        // blow up the HTTP response. Full data is still available internally.
+        const MAX_LID_DISPLAY = 50
+        const lidEntries = [...this.lidMap.entries()].slice(0, MAX_LID_DISPLAY)
+
         return {
             state: this.state,
-            trackedContacts: [...new Set(
-                [...this.subscriptions.keys()].filter(k => k.includes('@s.whatsapp.net'))
-            )],
-            lidMappings: Object.fromEntries(this.lidMap),
+            trackedContacts,
+            lidMappings: Object.fromEntries(lidEntries),
+            lidMappingCount: this.lidMap.size,
             allLidCount: this.allLidToPhone.size,
             pendingLids: this.pendingLidEvents.length,
             reconnectAttempts: this._reconnectAttempts,
         }
+    }
+
+    // Expose cached QR for HTTP polling fallback
+    get currentQR() {
+        return this._currentQR
     }
 
     // ── Socket creation ────────────────────────────────────
@@ -130,7 +160,7 @@ class WhatsAppService {
                     creds: state.creds,
                     keys: makeCacheableSignalKeyStore(state.keys, P),
                 },
-                browser: Browsers.ubuntu('WaStat Bridge'),
+                browser: Browsers.macOS('WaStat Bridge'),
                 syncFullHistory: false,
                 generateHighQualityLinkPreview: false,
             })
@@ -162,6 +192,8 @@ class WhatsAppService {
                         width: 300,
                         margin: 2,
                     })
+                    // FIX: cache so late HTTP-polling clients can fetch it
+                    this._currentQR = qrBase64
                     this.ws.broadcastQR(qrBase64)
                 } catch (err) {
                     logger.error({ err: err.message }, 'Failed to encode QR')
@@ -171,6 +203,8 @@ class WhatsAppService {
             if (connection === 'open') {
                 this.state = STATE.CONNECTED
                 this._reconnectAttempts = 0
+                // FIX: QR is no longer valid once authenticated
+                this._currentQR = null
                 const phoneNumber = sock.user?.id?.split(':')[0] || 'Unknown'
                 logger.info({ phoneNumber }, '✅ WhatsApp Web connected!')
                 this.ws.broadcastAuthSuccess(phoneNumber)
@@ -205,19 +239,22 @@ class WhatsAppService {
             }
 
             // ── Correlation window check ───────────────────────
-            // If a @lid arrives while the correlation window is open,
-            // it's almost certainly the LID for the phone we just subscribed.
-            // This is the key fix for session-restore (no contacts.upsert).
-            if (jid.includes('@lid') && this._correlationWindow) {
-                const win = this._correlationWindow
-                if (Date.now() < win.expiresAt && !this.lidMap.has(jid)) {
-                    logger.info(
-                        { lid: jid, phoneJid: win.phoneJid, contactId: win.contactId },
-                        '✅ LID learned via correlation window'
-                    )
-                    this.lidMap.set(jid, win.contactId)
-                    this.allLidToPhone.set(jid, win.phoneJid)
-                    this._correlationWindow = null
+            // If a @lid arrives while any correlation window is open for a
+            // phone JID we just subscribed to, record that mapping.
+            // FIX: iterate the Map so concurrent subscriptions don't race.
+            if (jid.includes('@lid') && !this.lidMap.has(jid)) {
+                const now = Date.now()
+                for (const [phoneJid, win] of this._correlationWindows) {
+                    if (now < win.expiresAt) {
+                        logger.info(
+                            { lid: jid, phoneJid, contactId: win.contactId },
+                            '✅ LID learned via correlation window'
+                        )
+                        this.lidMap.set(jid, win.contactId)
+                        this.allLidToPhone.set(jid, phoneJid)
+                        this._correlationWindows.delete(phoneJid)
+                        break
+                    }
                 }
             }
 
@@ -226,8 +263,13 @@ class WhatsAppService {
             if (contactId === undefined) {
                 if (jid.includes('@lid')) {
                     logger.warn({ jid }, '@lid still unresolved — parking')
-                    this.pendingLidEvents.push({ jid, presence })
-                    if (this.pendingLidEvents.length > 200) this.pendingLidEvents.shift()
+                    // FIX: evict expired entries before adding a new one
+                    this._evictStalePending()
+                    if (this.pendingLidEvents.length < MAX_PENDING_LID_EVENTS) {
+                        this.pendingLidEvents.push({ jid, presence, queuedAt: Date.now() })
+                    } else {
+                        logger.warn({ jid }, 'Pending LID queue full — dropping event')
+                    }
                 } else {
                     logger.info({ jid }, 'Untracked phone JID — ignoring')
                 }
@@ -279,21 +321,19 @@ class WhatsAppService {
     }
 
     // ── Correlation window ─────────────────────────────────
-    // Open a short time window right before presenceSubscribe().
-    // Any @lid ping that arrives within this window is correlated
-    // to the phone number we're subscribing to.
+    // FIX: keyed by phoneJid so multiple concurrent subscriptions each have
+    // their own window and don't overwrite each other.
     _openCorrelationWindow(phoneJid, contactId) {
-        this._correlationWindow = {
-            phoneJid,
+        this._correlationWindows.set(phoneJid, {
             contactId,
             expiresAt: Date.now() + LID_CORRELATION_WINDOW_MS,
-        }
+        })
         logger.info({ phoneJid, windowMs: LID_CORRELATION_WINDOW_MS }, 'Correlation window opened')
 
-        // Auto-close after the window expires
         setTimeout(() => {
-            if (this._correlationWindow?.phoneJid === phoneJid) {
-                this._correlationWindow = null
+            const win = this._correlationWindows.get(phoneJid)
+            if (win && Date.now() >= win.expiresAt) {
+                this._correlationWindows.delete(phoneJid)
             }
         }, LID_CORRELATION_WINDOW_MS)
     }
@@ -385,6 +425,16 @@ class WhatsAppService {
             }
         }
         this.pendingLidEvents = remaining
+    }
+
+    // FIX: discard pending events that have exceeded their TTL
+    _evictStalePending() {
+        if (this.pendingLidEvents.length === 0) return
+        const cutoff = Date.now() - PENDING_LID_TTL_MS
+        const before = this.pendingLidEvents.length
+        this.pendingLidEvents = this.pendingLidEvents.filter(p => p.queuedAt > cutoff)
+        const evicted = before - this.pendingLidEvents.length
+        if (evicted > 0) logger.info({ evicted }, 'Evicted stale pending LID events')
     }
 
     // ── Presence subscription ──────────────────────────────
