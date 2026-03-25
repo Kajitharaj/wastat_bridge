@@ -279,22 +279,27 @@ class WhatsAppService {
     //      Offline/typing/composing events are stored silently; Flutter retrieves
     //      full history via GET /history/:contactId.
     //
-    _handlePresence(jid, presence, contactId) {
+    async _handlePresence(jid, presence, contactId) {
         const status = presence.lastKnownPresence
         const lastSeen = presence.lastSeen ? presence.lastSeen * 1000 : null
         const ts = Date.now()
 
-        // 1. Persist every event regardless of status
-        presenceStore.appendPresence(contactId, { jid, status, lastSeen, ts })
-            .catch(err => logger.warn({ err: err.message }, 'Failed to persist presence event'))
+        // 1. Persist every event — appendPresence returns false if it was a
+        //    duplicate (same status within 30 s) and skips the write.
+        const stored = await presenceStore.appendPresence(contactId, { jid, status, lastSeen, ts })
 
-        // 2. Broadcast via WebSocket
+        // 2. Broadcast ALL presence events via WebSocket.
+        //
+        // Previously only 'available' events were broadcast to save battery.
+        // That is no longer necessary: the Flutter WebSocket is only connected
+        // while the app is in the foreground (BridgeService.onAppBackground()
+        // disconnects it). Background delivery is handled by WorkManager polling
+        // /history/bulk every 15 minutes. So when the socket IS open the app is
+        // actively in use, and sending every status transition (available,
+        // unavailable, composing…) gives the UI full real-time fidelity at zero
+        // extra battery cost.
         const isOnline = status === 'available'
-        logger.info(
-            { jid, status, isOnline, contactId },
-            isOnline ? 'Online — broadcasting to Flutter' : 'Offline — broadcasting to Flutter'
-        )
-
+        logger.info({ jid, status, isOnline, contactId, stored }, '📡 Broadcasting presence to Flutter')
         this.ws.broadcastPresence({ jid, status, lastSeen, contactId, ts })
     }
 

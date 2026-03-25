@@ -12,14 +12,14 @@
 //     evicted on the next sweep — no manual action needed.
 
 const storage = require('node-persist')
-const path    = require('path')
-const logger  = require('./logger')
+const path = require('path')
+const logger = require('./logger')
 
-const RETENTION_DAYS    = 3
-const CLEANUP_INTERVAL  = 60 * 60 * 1000   // 1 hour
+const RETENTION_DAYS = 3
+const CLEANUP_INTERVAL = 60 * 60 * 1000   // 1 hour
 
-let _initialised      = false
-let _cleanupInterval  = null
+let _initialised = false
+let _cleanupInterval = null
 
 // ── Initialise ─────────────────────────────────────────────────────────────
 async function init(storageDir) {
@@ -53,41 +53,98 @@ function stop() {
 // ── Key helpers ────────────────────────────────────────────────────────────
 function _dateStr(date = new Date()) {
     // YYYY-MM-DD in local time
-    const y  = date.getFullYear()
-    const m  = String(date.getMonth() + 1).padStart(2, '0')
-    const d  = String(date.getDate()).padStart(2, '0')
+    const y = date.getFullYear()
+    const m = String(date.getMonth() + 1).padStart(2, '0')
+    const d = String(date.getDate()).padStart(2, '0')
     return `${y}-${m}-${d}`
 }
 
 function _key(contactId, dateStr) {
     // Sanitise contactId so it cannot break key parsing (no colons)
     const safe = String(contactId).replace(/:/g, '_')
-    return ` :${safe}:${dateStr}`
+    return `presence:${safe}:${dateStr}`
 }
 
 function _parseKey(key) {
     // Returns { contactId, dateStr } or null
     const parts = key.split(':')
     if (parts.length < 3 || parts[0] !== 'presence') return null
-    const dateStr   = parts[parts.length - 1]
+    const dateStr = parts[parts.length - 1]
     const contactId = parts.slice(1, -1).join(':')  // handles contactIds with colons
     return { contactId, dateStr }
 }
 
 // ── Write ──────────────────────────────────────────────────────────────────
 
+// Fallback dedup window used only for 'available' events where WhatsApp does
+// not supply a lastSeen value. Covers the race where the WS handler and a
+// history-sync call appendPresence for the same online event within seconds.
+const DEDUP_WINDOW_MS = 30_000   // 30 seconds
+
+/**
+ * Determine whether `event` is a duplicate of something already in `existing`.
+ *
+ * Two-strategy approach:
+ *
+ *   unavailable  →  use lastSeen (exact match)
+ *     WhatsApp sets lastSeen once when the contact goes offline and it never
+ *     changes. The same event arriving via WebSocket at ts=T and again via
+ *     /history/bulk at ts=T+90s will have identical lastSeen values, so ts-based
+ *     windowing would miss it. Exact lastSeen match is the only reliable key.
+ *
+ *   available / other  →  use ts window (±DEDUP_WINDOW_MS)
+ *     Online events carry no lastSeen (null). We fall back to comparing bridge
+ *     recording times and accept a small window to absorb delivery jitter.
+ *
+ * @param {Array}  existing  - current events array for this day
+ * @param {{ status: string, lastSeen: number|null, ts: number }} event
+ * @returns {boolean}
+ */
+function _isDuplicate(existing, event) {
+    if (event.status === 'unavailable' && event.lastSeen != null) {
+        // Canonical identity for offline events: same status + same lastSeen
+        return existing.some(
+            e => e.status === 'unavailable' && e.lastSeen === event.lastSeen
+        )
+    }
+
+    // Fallback for available / composing / recording — compare by ts window
+    return existing.some(
+        e => e.status === event.status && Math.abs(e.ts - event.ts) <= DEDUP_WINDOW_MS
+    )
+}
+
 /**
  * Append a presence event to today's record for contactId.
+ * Silently skips the write if the event is identified as a duplicate by
+ * _isDuplicate(), preventing double-entries from concurrent WebSocket
+ * broadcasts and history-sync runs even when bridge recording times differ.
  *
  * @param {string}  contactId
  * @param {{ jid: string, status: string, lastSeen: number|null, ts: number }} event
+ * @returns {Promise<boolean>} true if written, false if skipped as duplicate
  */
 async function appendPresence(contactId, event) {
-    if (!_initialised) return
-    const key      = _key(contactId, _dateStr())
+    if (!_initialised) return false
+
+    const key = _key(contactId, _dateStr())
     const existing = (await storage.getItem(key)) ?? []
+
+    if (_isDuplicate(existing, event)) {
+        logger.debug(
+            { contactId, status: event.status, lastSeen: event.lastSeen, ts: event.ts },
+            'Duplicate presence event — skipped'
+        )
+        return false
+    }
+
     existing.push(event)
     await storage.setItem(key, existing)
+    logger.debug(
+        { contactId, status: event.status, lastSeen: event.lastSeen, ts: event.ts, dayTotal: existing.length },
+        'Presence event stored'
+    )
+    return true
 }
 
 // ── Read ───────────────────────────────────────────────────────────────────
@@ -103,13 +160,13 @@ async function appendPresence(contactId, event) {
 async function getHistory(contactId, days = RETENTION_DAYS) {
     if (!_initialised) return []
     const result = []
-    const today  = new Date()
+    const today = new Date()
     for (let i = days - 1; i >= 0; i--) {
-        const d       = new Date(today)
+        const d = new Date(today)
         d.setDate(d.getDate() - i)
         const dateStr = _dateStr(d)
-        const key     = _key(contactId, dateStr)
-        const events  = (await storage.getItem(key)) ?? []
+        const key = _key(contactId, dateStr)
+        const events = (await storage.getItem(key)) ?? []
         result.push({ date: dateStr, events })
     }
     return result   // [oldest … today]
@@ -138,12 +195,12 @@ async function getSummary(contactIds, days = RETENTION_DAYS) {
  */
 async function cleanup() {
     if (!_initialised) return
-    const cutoff    = new Date()
+    const cutoff = new Date()
     cutoff.setDate(cutoff.getDate() - RETENTION_DAYS)
     const cutoffStr = _dateStr(cutoff)   // YYYY-MM-DD of the oldest *allowed* day
 
-    const keys    = await storage.keys()
-    let   deleted = 0
+    const keys = await storage.keys()
+    let deleted = 0
 
     for (const key of keys) {
         const parsed = _parseKey(key)
