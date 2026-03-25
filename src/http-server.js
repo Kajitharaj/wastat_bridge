@@ -4,6 +4,7 @@
 //
 //  GET  /health                  → liveness probe (no auth)
 //  GET  /status                  → bridge health + connection state
+//  GET  /contacts                → all tracked contacts with their IDs
 //  GET  /qr                      → current QR code (polling fallback)
 //  POST /subscribe               → track a phone number
 //  POST /unsubscribe             → stop tracking
@@ -91,6 +92,16 @@ function createHttpServer(whatsappService, wsManager) {
             'GET /status → 200'
         )
         res.json(payload)
+    })
+
+    // Get all tracked contacts with their contact IDs
+    app.get('/contacts', requireSecret, (req, res) => {
+        const contacts = whatsappService.getTrackedContactsWithIds()
+        logger.info(
+            { count: contacts.length },
+            `GET /contacts → 200 (${contacts.length} tracked contacts)`
+        )
+        res.json({ count: contacts.length, contacts })
     })
 
     // QR polling fallback

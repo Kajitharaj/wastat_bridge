@@ -95,6 +95,22 @@ class WhatsAppService {
         this.ws.broadcastAuthLogout()
     }
 
+    getTrackedContactsWithIds() {
+        // Returns array of { jid, phone, contactId } for all tracked contacts
+        const contacts = []
+        const seen = new Set()   // avoid duplicates
+
+        for (const [key, contactId] of this.subscriptions.entries()) {
+            if (key.includes('@s.whatsapp.net') && !seen.has(key)) {
+                seen.add(key)
+                const phone = key.split('@')[0]   // extract phone number from JID
+                contacts.push({ jid: key, phone, contactId })
+            }
+        }
+
+        return contacts
+    }
+
     getStatus() {
         const trackedContacts = [...new Set(
             [...this.subscriptions.keys()].filter(k => k.includes('@s.whatsapp.net'))
