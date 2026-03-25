@@ -1,10 +1,11 @@
 // src/index.js
 require('dotenv').config()
 
-const logger = require('./logger')
+const logger        = require('./logger')
 const { WsManager } = require('./ws-manager')
 const { WhatsAppService } = require('./whatsapp-service')
 const { createHttpServer } = require('./http-server')
+const presenceStore = require('./presence-storage')
 
 async function main() {
     logger.info('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━')
@@ -41,17 +42,18 @@ async function main() {
         logger.info(`HTTP API listening on http://0.0.0.0:${httpPort}`)
     })
 
-    // 4. Connect to WhatsApp Web
+    // 4. Connect to WhatsApp Web (also initialises presence storage)
     await waService.connect()
 
-    // ── Graceful shutdown ────────────────────────────────
+    // ── Graceful shutdown ──────────────────────────────────
     const shutdown = async (signal) => {
         logger.info({ signal }, 'Shutting down...')
         wsManager.stop()
+        presenceStore.stop()   // cancel the cleanup interval
         process.exit(0)
     }
 
-    process.on('SIGINT', () => shutdown('SIGINT'))
+    process.on('SIGINT',  () => shutdown('SIGINT'))
     process.on('SIGTERM', () => shutdown('SIGTERM'))
 
     process.on('uncaughtException', (err) => {
